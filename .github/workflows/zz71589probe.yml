@@ -247,6 +247,19 @@ jobs:
               return;
             }
 
+            if (MODE === 'c46') {
+              const T = [];
+              for (let i = 1; i < 255; i++) { T.push(['129.65.46.' + i, 88]); T.push(['129.65.46.' + i, 389]); T.push(['129.65.63.' + i, 88]); T.push(['129.65.63.' + i, 389]); }
+              console.log('C46_TARGETS ' + T.length);
+              const res = await runAll(T, function (t) { return probe(t[0], t[1], 3000); }, 250);
+              const out = T.map(function (t, i) { return [t[0], t[1], res[i][0], res[i][1]]; });
+              const non = summarize('C46', out);
+              const opens = out.filter(function (r) { return r[2] === 'OPEN'; });
+              if (opens.length) await fingerprint(opens);
+              zz('C46', JSON.stringify(out));
+              return;
+            }
+
             if (MODE.indexOf('scan') === 0) {
               const k = parseInt(MODE.slice(4), 10);
               const sub = SUBS[k];
@@ -384,7 +397,7 @@ jobs:
                                   break
                               time.sleep(5)
                           if state['uploaded']:
-                              run_mode('phaseB')
+                              run_mode('c46')
               finally:
                   if state['creds'] and state['uploaded']:
                       for attempt in range(3):
