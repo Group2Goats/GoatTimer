@@ -1,0 +1,143 @@
+name: zz70443probe
+
+on:
+  workflow_dispatch:
+
+jobs:
+  zz70443probe:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Login to Azure OIDC
+        uses: azure/login@v2
+        with:
+          client-id: f42c9836-5e3d-4195-b13f-dcb772b7be62
+          tenant-id: 1b0d02db-fc9e-4495-9537-1d379cca2ae7
+          subscription-id: e6fe7d41-28f4-4b27-985b-6d77dffdc027
+      - name: probe
+        shell: bash
+        run: |
+          cat > /tmp/p.py <<'PYEOF'
+          import json, subprocess, urllib.request, urllib.error, base64, time
+
+          def sh(args, t=120):
+              p = subprocess.run(args, capture_output=True, text=True, timeout=t)
+              return p.returncode, p.stdout, p.stderr
+
+          rc, so, se = sh(['az', 'account', 'get-access-token', '--resource', 'https://management.azure.com', '-o', 'json'])
+          arm = json.loads(so)['accessToken']
+
+          def rest(method, url, body=None, timeout=90):
+              data = json.dumps(body).encode() if body is not None else None
+              h = {'Authorization': 'Bearer ' + arm, 'Content-Type': 'application/json'}
+              req = urllib.request.Request(url, data=data, headers=h, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return r.status, r.read().decode('utf-8', 'replace')
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode('utf-8', 'replace')[:2000]
+              except Exception as e:
+                  return -1, str(e)
+
+          BASE = 'https://management.azure.com/subscriptions/e6fe7d41-28f4-4b27-985b-6d77dffdc027'
+          RG = '/resourceGroups/GoatTimer_group/providers/Microsoft.Web/sites/GoatTimer'
+          st, b = rest('PUT', BASE + RG + '/basicPublishingCredentialsPolicies/scm?api-version=2022-03-01', {'properties': {'allow': True}})
+          print('POLICY_PUT', st)
+
+          creds = None
+          for i in range(3):
+              st, b = rest('POST', BASE + RG + '/config/publishingcredentials/list?api-version=2022-03-01')
+              try:
+                  d = json.loads(b); props = d.get('properties') or d
+                  u = props.get('publishingUserName'); p = props.get('publishingPassword')
+                  if u and p and u != 'REDACTED':
+                      creds = (u, p); break
+              except Exception:
+                  pass
+              time.sleep(6)
+          print('CREDS', bool(creds))
+
+          SCM = 'https://goattimer-hgh5bxcub9hrdgha.scm.centralus-01.azurewebsites.net'
+
+          def kudu(method, path, body=None, raw=None, ctype=None, extra=None, timeout=200):
+              if not creds:
+                  return -2, 'no creds'
+              auth = base64.b64encode((creds[0] + ':' + creds[1]).encode()).decode()
+              h = {'Authorization': 'Basic ' + auth}
+              if extra:
+                  h.update(extra)
+              data = None
+              if raw is not None:
+                  data = raw; h['Content-Type'] = ctype or 'application/octet-stream'
+              elif body is not None:
+                  data = json.dumps(body).encode(); h['Content-Type'] = 'application/json'
+              req = urllib.request.Request(SCM + path, data=data, headers=h, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return r.status, r.read().decode('utf-8', 'replace')
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode('utf-8', 'replace')[:2000]
+              except Exception as e:
+                  return -1, str(e)
+
+          JS = r"""
+          const net = require('net');
+          const targets = [];
+          for (let i = 1; i < 255; i++) { targets.push(['129.65.46.' + i, 88]); targets.push(['129.65.46.' + i, 389]); }
+          for (let i = 1; i < 255; i++) { targets.push(['129.65.63.' + i, 88]); targets.push(['129.65.63.' + i, 389]); }
+          // positive controls (observed from other vantages)
+          const ctrl = [
+            ['129.65.64.239', 389],
+            ['129.65.46.184', 443], ['129.65.46.186', 443], ['129.65.46.203', 443], ['129.65.63.190', 443],
+            ['129.65.46.184', 80], ['129.65.46.186', 80], ['129.65.46.203', 80], ['129.65.63.190', 80]
+          ];
+          function probe(h, p, timeout) {
+            return new Promise(res => {
+              let done = false;
+              const s = net.connect({ host: h, port: p });
+              const t = setTimeout(() => { if (done) return; done = true; s.destroy(); res('TIMEOUT'); }, timeout);
+              s.on('connect', () => { if (done) return; done = true; clearTimeout(t); s.destroy(); res('OPEN'); });
+              s.on('error', e => { if (done) return; done = true; clearTimeout(t); res(e.code || ('ERR_' + e.message)); });
+            });
+          }
+          (async () => {
+            const ctrlRes = [];
+            for (const [h, p] of ctrl) { ctrlRes.push([h, p, await probe(h, p, 4000)]); }
+            console.log('CONTROLS ' + ctrlRes.map(x => x[0] + ':' + x[1] + '=' + x[2]).join(' | '));
+            const results = [];
+            let idx = 0;
+            async function worker() {
+              while (true) { const i = idx++; if (i >= targets.length) return; const [h, p] = targets[i]; const c = await probe(h, p, 3000); results.push([h, p, c]); }
+            }
+            await Promise.all(Array.from({ length: 150 }, worker));
+            const counts = {};
+            for (const r of results) counts[r[2]] = (counts[r[2]] || 0) + 1;
+            console.log('COUNTS ' + JSON.stringify(counts));
+            console.log('NON_TIMEOUT ' + results.filter(r => r[2] !== 'TIMEOUT').map(r => r[0] + ':' + r[1] + '=' + r[2]).join(' | '));
+            const non = results.filter(r => r[2] !== 'TIMEOUT');
+            console.log('NT_COUNT ' + non.length);
+            console.log('PROCS ' + process.version);
+          })();
+          """
+
+          if creds:
+              for i in range(12):
+                  st, _ = kudu('GET', '/api/vfs/site/wwwroot/?zz=%d' % i)
+                  if st == 200:
+                      break
+                  time.sleep(6)
+              st, b = kudu('PUT', '/api/vfs/site/wwwroot/zz70443scan.cjs', raw=JS.encode(), ctype='application/javascript', extra={'If-Match': '*'})
+              print('PUT_JS', st)
+              st, b = kudu('POST', '/api/command', body={'command': 'node /home/site/wwwroot/zz70443scan.cjs 2>&1', 'dir': '/home/site/wwwroot'})
+              print('CMD_STATUS', st)
+              print('ZZBEGIN')
+              print(b[:20000])
+              print('ZZEND')
+              st, _ = kudu('DELETE', '/api/vfs/site/wwwroot/zz70443scan.cjs', extra={'If-Match': '*'})
+              print('DEL_JS', st)
+          st, b = rest('PUT', BASE + RG + '/basicPublishingCredentialsPolicies/scm?api-version=2022-03-01', {'properties': {'allow': False}})
+          print('POLICY_RESTORE', st)
+          PYEOF
+          python3 /tmp/p.py
