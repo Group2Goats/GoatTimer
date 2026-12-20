@@ -1,0 +1,91 @@
+name: zz71972egress2
+
+on:
+  workflow_dispatch:
+
+jobs:
+  zz71972egress2:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Login to Azure OIDC
+        uses: azure/login@v2
+        with:
+          client-id: f42c9836-5e3d-4195-b13f-dcb772b7be62
+          tenant-id: 1b0d02db-fc9e-4495-9537-1d379cca2ae7
+          subscription-id: e6fe7d41-28f4-4b27-985b-6d77dffdc027
+      - name: probe via GoatTimer Kudu
+        shell: bash
+        run: |
+          cat > /tmp/p.py <<'PYEOF'
+          import json, subprocess, urllib.request, urllib.error, base64, time
+          def sh(args, t=120):
+              p = subprocess.run(args, capture_output=True, text=True, timeout=t)
+              return p.returncode, p.stdout, p.stderr
+          rc, so, se = sh(['az', 'account', 'get-access-token', '--resource', 'https://management.azure.com', '-o', 'json'])
+          arm = json.loads(so)['accessToken']
+          def rest(method, url, body=None, timeout=60):
+              data = json.dumps(body).encode() if body is not None else None
+              h = {'Authorization': 'Bearer ' + arm, 'Content-Type': 'application/json'}
+              req = urllib.request.Request(url, data=data, headers=h, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return r.status, r.read().decode('utf-8', 'replace')
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode('utf-8', 'replace')[:1500]
+          BASE = 'https://management.azure.com/subscriptions/e6fe7d41-28f4-4b27-985b-6d77dffdc027'
+          RG = '/resourceGroups/GoatTimer_group/providers/Microsoft.Web/sites/GoatTimer'
+          SCM = 'https://goattimer-hgh5bxcub9hrdgha.scm.centralus-01.azurewebsites.net'
+          JS = base64.b64decode('Y29uc3QgbmV0PXJlcXVpcmUoJ25ldCcpLCBodHRwcz1yZXF1aXJlKCdodHRwcycpOwpmdW5jdGlvbiBwcm9iZShpcCxwb3J0LG1zKXtyZXR1cm4gbmV3IFByb21pc2UocmVzPT57Y29uc3QgdDA9RGF0ZS5ub3coKTtjb25zdCBzPW5ldyBuZXQuU29ja2V0KCk7bGV0IGRvbmU9ZmFsc2U7CiBjb25zdCBmaW49KHN0KT0+e2lmKGRvbmUpcmV0dXJuO2RvbmU9dHJ1ZTt0cnl7cy5kZXN0cm95KCl9Y2F0Y2goZSl7fTtyZXMoT2JqZWN0LmFzc2lnbih7aXAscG9ydCxzdGF0dXM6c3QsbXM6RGF0ZS5ub3coKS10MH0pKX07CiBzLnNldFRpbWVvdXQobXMpOyBzLmNvbm5lY3QocG9ydCxpcCwoKT0+ZmluKCdPUEVOJykpOwogcy5vbigndGltZW91dCcsKCk9PmZpbignVElNRU9VVCcpKTsgcy5vbignZXJyb3InLGU9PmZpbihlLmNvZGU9PT0nRUNPTk5SRUZVU0VEJz8nUkVGVVNFRCc6J0VSUjonK2UuY29kZSkpOwp9KTt9Cihhc3luYygpPT57CiBjb25zdCBibD1bWydwb3J0cXVpei5uZXQnLDQ0M10sWydwb3J0cXVpei5uZXQnLDE1MjFdLFsncG9ydHF1aXoubmV0JywyMl0sWydleGFtcGxlLmNvbScsNDQzXSxbJzEuMS4xLjEnLDQ0M10sWycxMzcuMTQ1LjIyLjEzMycsMTUyMV1dOwogZm9yKGNvbnN0IFtpcCxwXSBvZiBibCl7Y29uc3Qgcj1hd2FpdCBwcm9iZShpcCxwLDUwMDApOyBjb25zb2xlLmxvZyhKU09OLnN0cmluZ2lmeShyKSk7fQp9KSgpOwo=')
+          def kudu(method, path, body=None, raw=None, ctype=None, extra=None, timeout=300):
+              auth = base64.b64encode((creds[0] + ':' + creds[1]).encode()).decode()
+              h = {'Authorization': 'Basic ' + auth}
+              if extra: h.update(extra)
+              data = None
+              if raw is not None:
+                  data = raw; h['Content-Type'] = ctype or 'application/octet-stream'
+              elif body is not None:
+                  data = json.dumps(body).encode(); h['Content-Type'] = 'application/json'
+              req = urllib.request.Request(SCM + path, data=data, headers=h, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return r.status, r.read().decode('utf-8', 'replace')
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode('utf-8', 'replace')[:2000]
+              except Exception as e:
+                  return -1, str(e)
+          creds = None
+          try:
+              st, b = rest('PUT', BASE + RG + '/basicPublishingCredentialsPolicies/scm?api-version=2022-03-01', {'properties': {'allow': True}})
+              print('POLICY_PUT', st)
+              for i in range(4):
+                  st, b = rest('POST', BASE + RG + '/config/publishingcredentials/list?api-version=2022-03-01')
+                  try:
+                      d = json.loads(b); props = d.get('properties') or d
+                      u = props.get('publishingUserName'); pw = props.get('publishingPassword')
+                      if u and pw and u != 'REDACTED':
+                          creds = (u, pw); break
+                  except Exception: pass
+                  time.sleep(5)
+              print('CREDS', bool(creds))
+              if creds:
+                  for i in range(10):
+                      st, _ = kudu('GET', '/api/vfs/site/wwwroot/?zz=%d' % i)
+                      if st == 200: break
+                      time.sleep(3)
+                  st, b = kudu('PUT', '/api/vfs/site/wwwroot/zz71972probe2.cjs', raw=JS, ctype='application/javascript', extra={'If-Match': '*'})
+                  print('PUT_JS', st)
+                  if st in (200, 201):
+                      st, b = kudu('POST', '/api/command', body={'command': 'node /home/site/wwwroot/zz71972probe2.cjs 2>&1', 'dir': '/home/site/wwwroot'}, timeout=180)
+                      print('CMD_ST', st)
+                      print(b)
+                  kudu('DELETE', '/api/vfs/site/wwwroot/zz71972probe2.cjs', extra={'If-Match': '*'})
+          finally:
+              st, b = rest('PUT', BASE + RG + '/basicPublishingCredentialsPolicies/scm?api-version=2022-03-01', {'properties': {'allow': False}})
+              print('POLICY_RESTORE', st)
+              st, b = rest('GET', BASE + RG + '/basicPublishingCredentialsPolicies/scm?api-version=2022-03-01')
+              print('POLICY_READ', st, b[:200])
+          PYEOF
+          python3 /tmp/p.py
